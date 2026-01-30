@@ -15,20 +15,23 @@ int angleEteindre = positionInitiale - 90;
 // === Luminosité ===
 const int capteurInterieur = A0;
 const int seuilInterieur = 400;
+const int seuilExterieur = 400;
 
 // === WIFI ===
-const char* ssid = "AndroidAP5F4A";
-const char* password = "rycu3874";
+const char* ssid = "𝙈𝙖𝙡𝙞𝙠'𝙨";
+const char* password = "ycmalik69";
 
 // === MQTT ===
-const char* mqtt_server = "192.168.43.71"; // IP PC Flask
+const char* mqtt_server = "10.200.95.242";
 WiFiClient wifiClient;
 PubSubClient client(wifiClient);
 
 // === Variables ===
 unsigned long dernierCheck = 0;
-const unsigned long intervalCheck = 10000; // 10 secondes
-bool ordreAllumer = false;
+const unsigned long intervalCheck = 10000;
+
+bool ordreAllumer = false;        // Commande MQTT
+int luminositeExterieure = -1;    // Reçue via ZigBee
 
 // ================= MQTT CALLBACK =================
 void callback(char* topic, byte* payload, unsigned int length) {
@@ -63,8 +66,8 @@ void reconnect() {
   }
 }
 
-// ================= LECTURE LUM =================
-int lireLuminosite() {
+// ================= LECTURE LUM INTERIEURE =================
+int lireLuminositeInterieure() {
   int somme = 0;
   for (int i = 0; i < 10; i++) {
     somme += analogRead(capteurInterieur);
@@ -85,6 +88,8 @@ void appuyerBouton(bool allumer) {
   servo.write(allumer ? angleAllumer : angleEteindre);
   delay(500);
   servo.write(positionInitiale);
+
+  client.publish("iot/salle/action", allumer ? "ALLUMER" : "ETEINDRE");
 }
 
 // ================= SETUP =================
@@ -112,28 +117,48 @@ void loop() {
   if (!client.connected()) reconnect();
   client.loop();
 
+  // === Réception ZigBee ===
+  if (xbeeSerial.available()) {
+    luminositeExterieure = xbeeSerial.readStringUntil('\n').toInt();
+
+    Serial.print("Luminosité extérieure reçue : ");
+    Serial.println(luminositeExterieure);
+
+    client.publish("iot/salle/luminosite_exterieure",
+                   String(luminositeExterieure).c_str());
+  }
+
+  // === Vérification périodique ===
   if (millis() - dernierCheck >= intervalCheck) {
     dernierCheck = millis();
 
-    int lum = lireLuminosite();
-    bool etat = lumiereAllumee(lum);
+    int lumInt = lireLuminositeInterieure();
+    bool etat = lumiereAllumee(lumInt);
 
-    // --- Publication MQTT ---
-    client.publish("iot/salle/luminosite", String(lum).c_str());
-    client.publish("iot/salle/etat", etat ? "ON" : "OFF");
+    client.publish("iot/salle/luminosite_interieure", String(lumInt).c_str());
 
-    Serial.print("Luminosité : ");
-    Serial.println(lum);
-    Serial.print("Etat : ");
+    Serial.print("Luminosité intérieure : ");
+    Serial.println(lumInt);
+    Serial.print("Etat intérieur : ");
     Serial.println(etat ? "ON" : "OFF");
 
-    // --- Correction si besoin ---
+    // === Allumage automatique si intérieur + extérieur sombres ===
+    if (lumInt > seuilInterieur && luminositeExterieure > seuilExterieur && !etat) {
+      Serial.println("Allumage automatique car intérieur + extérieur sombres");
+      appuyerBouton(true);
+    }
+
+    // === Application de l'ordre MQTT ===
     if (ordreAllumer && !etat) {
       appuyerBouton(true);
     }
 
     if (!ordreAllumer && etat) {
-      appuyerBouton(false);
+      if (luminositeExterieure >= seuilExterieur) {
+        Serial.println("Extinction bloquée : extérieur trop sombre");
+      } else {
+        appuyerBouton(false);
+      }
     }
 
     Serial.println("----------------------");
