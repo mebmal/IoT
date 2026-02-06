@@ -19,5 +19,5 @@ void loop() {
   Serial.print("Luminosité envoyée : ");
   Serial.println(luminosite);
 
-  delay(2000);
+  delay(10000);
 }
