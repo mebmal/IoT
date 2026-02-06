@@ -3,6 +3,23 @@
 #include <WiFiS3.h>
 #include <PubSubClient.h>
 
+#include "sha256.h"
+
+const char* SECRET_KEY = "CLE_SECRETE_IOT_2026";
+
+String hmacHex(String msg) {
+  uint8_t out[32];
+  hmac_sha256(
+    (uint8_t*)SECRET_KEY, strlen(SECRET_KEY),
+    (uint8_t*)msg.c_str(), msg.length(),
+    out
+  );
+  String s="";
+  for(int i=0;i<32;i++){ if(out[i]<16)s+="0"; s+=String(out[i],HEX);}
+  return s;
+}
+
+
 // === ZigBee ===
 SoftwareSerial xbeeSerial(2, 3); // RX, TX
 
@@ -18,11 +35,11 @@ const int seuilInterieur = 400;
 const int seuilExterieur = 400;
 
 // === WIFI ===
-const char* ssid = "𝙈𝙖𝙡𝙞𝙠'𝙨";
-const char* password = "ycmalik69";
+const char* ssid = "AndroidAP5F4A";
+const char* password = "rycu3874";
 
 // === MQTT ===
-const char* mqtt_server = "10.200.95.242";
+const char* mqtt_server = "192.168.43.71"; // IP PC Flask
 WiFiClient wifiClient;
 PubSubClient client(wifiClient);
 
@@ -117,45 +134,68 @@ void loop() {
   if (!client.connected()) reconnect();
   client.loop();
 
-  // === Réception ZigBee ===
+  // ===== Réception ZigBee sécurisée =====
   if (xbeeSerial.available()) {
-    luminositeExterieure = xbeeSerial.readStringUntil('\n').toInt();
+    String trame = xbeeSerial.readStringUntil('\n');
+    trame.trim();
 
-    Serial.print("Luminosité extérieure reçue : ");
+    int sep = trame.indexOf('|');
+    if (sep < 0) {
+      Serial.println("Trame invalide (pas de |)");
+      return;
+    }
+
+    String valeurStr = trame.substring(0, sep);
+    String hmacRecu  = trame.substring(sep + 1);
+
+    String hmacCalc = hmacHex(valeurStr);
+
+    if (hmacRecu != hmacCalc) {
+      Serial.println("HMAC invalide → message rejeté");
+      return;
+    }
+
+    luminositeExterieure = valeurStr.toInt();
+    Serial.print("Luminosité extérieure authentifiée : ");
     Serial.println(luminositeExterieure);
 
-    client.publish("iot/salle/luminosite_exterieure",
-                   String(luminositeExterieure).c_str());
+    client.publish(
+      "iot/salle/luminosite_exterieure",
+      String(luminositeExterieure).c_str()
+    );
   }
 
-  // === Vérification périodique ===
+  // ===== Vérification périodique =====
   if (millis() - dernierCheck >= intervalCheck) {
     dernierCheck = millis();
+
+    // sécurité : pas encore de donnée extérieure
+    if (luminositeExterieure < 0) {
+      Serial.println("En attente de luminosité extérieure...");
+      return;
+    }
 
     int lumInt = lireLuminositeInterieure();
     bool etat = lumiereAllumee(lumInt);
 
     client.publish("iot/salle/luminosite_interieure", String(lumInt).c_str());
 
-    Serial.print("Luminosité intérieure : ");
-    Serial.println(lumInt);
-    Serial.print("Etat intérieur : ");
-    Serial.println(etat ? "ON" : "OFF");
-
-    // === Allumage automatique si intérieur + extérieur sombres ===
-    if (lumInt > seuilInterieur && luminositeExterieure > seuilExterieur && !etat) {
-      Serial.println("Allumage automatique car intérieur + extérieur sombres");
+    // === Logique automatique ===
+    if (lumInt > seuilInterieur &&
+        luminositeExterieure > seuilExterieur &&
+        !etat) {
+      Serial.println("Allumage auto (int + ext sombres)");
       appuyerBouton(true);
     }
 
-    // === Application de l'ordre MQTT ===
+    // === Commande MQTT ===
     if (ordreAllumer && !etat) {
       appuyerBouton(true);
     }
 
     if (!ordreAllumer && etat) {
       if (luminositeExterieure >= seuilExterieur) {
-        Serial.println("Extinction bloquée : extérieur trop sombre");
+        Serial.println("Extinction bloquée (extérieur sombre)");
       } else {
         appuyerBouton(false);
       }
