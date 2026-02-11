@@ -35,11 +35,11 @@ const int seuilInterieur = 400;
 const int seuilExterieur = 400;
 
 // === WIFI ===
-const char* ssid = "AndroidAP5F4A";
-const char* password = "rycu3874";
+const char* ssid = "𝙈𝙖𝙡𝙞𝙠'𝙨";
+const char* password = "ycmalik69";
 
 // === MQTT ===
-const char* mqtt_server = "192.168.43.71"; // IP PC Flask
+const char* mqtt_server = "10.234.159.242"; // IP PC Flask
 WiFiClient wifiClient;
 PubSubClient client(wifiClient);
 
@@ -47,10 +47,29 @@ PubSubClient client(wifiClient);
 unsigned long dernierCheck = 0;
 const unsigned long intervalCheck = 10000;
 
+// === Reconnexion MQTT non bloquante ===
+unsigned long lastReconnectAttempt = 0;
+const unsigned long reconnectInterval = 2000;
+
+// === Servo non bloquant ===
+bool servoMoving = false;
+unsigned long servoMoveStart = 0;
+const unsigned long servoMoveDuration = 500;
+int servoTargetAngle = 90;
+
 bool ordreAllumer = false;        // Commande MQTT
 int luminositeExterieure = -1;    // Reçue via ZigBee
 
-// ================= MQTT CALLBACK =================
+// === Mode repos (sleep) ===
+const int buttonPin = 4;          // bouton poussoir externe (GPIO) - wiring: button -> VCC when pressed
+const int sleepLedPin = LED_BUILTIN; // LED intégrée
+bool sleepMode = false;
+unsigned long lastButtonChange = 0;
+const unsigned long debounceDelay = 50;
+int lastReading = LOW;        // dernière lecture brute
+int buttonState = LOW;        // état stable (après debounce)
+
+// ================= MQTT CALLBACK =================A
 void callback(char* topic, byte* payload, unsigned int length) {
   String msg = "";
   for (unsigned int i = 0; i < length; i++) {
@@ -69,17 +88,20 @@ void callback(char* topic, byte* payload, unsigned int length) {
 }
 
 // ================= MQTT RECONNECT =================
-void reconnect() {
-  while (!client.connected()) {
-    Serial.print("Connexion MQTT...");
-    if (client.connect("ArduinoSalleClient")) {
-      Serial.println("OK");
-      client.subscribe("iot/salle/lum");
-    } else {
-      Serial.print("Erreur MQTT : ");
-      Serial.println(client.state());
-      delay(2000);
-    }
+// Try to reconnect once (non-blocking). Called periodically from loop().
+void tryReconnect() {
+  if (client.connected()) return;
+  unsigned long now = millis();
+  if (now - lastReconnectAttempt < reconnectInterval) return;
+  lastReconnectAttempt = now;
+
+  Serial.print("Connexion MQTT...");
+  if (client.connect("ArduinoSalleClient")) {
+    Serial.println("OK");
+    client.subscribe("iot/salle/lum");
+  } else {
+    Serial.print("Erreur MQTT : ");
+    Serial.println(client.state());
   }
 }
 
@@ -102,9 +124,16 @@ void appuyerBouton(bool allumer) {
   Serial.print("Servo : ");
   Serial.println(allumer ? "ALLUMER" : "ETEINDRE");
 
-  servo.write(allumer ? angleAllumer : angleEteindre);
-  delay(500);
-  servo.write(positionInitiale);
+  if (sleepMode) {
+    Serial.println("Mode repos actif -> action ignoree");
+    return;
+  }
+
+  // Démarrer le mouvement du servo de manière non bloquante
+  servoTargetAngle = allumer ? angleAllumer : angleEteindre;
+  servo.write(servoTargetAngle);
+  servoMoveStart = millis();
+  servoMoving = true;
 
   client.publish("iot/salle/action", allumer ? "ALLUMER" : "ETEINDRE");
 }
@@ -125,23 +154,66 @@ void setup() {
   }
   Serial.println(" OK");
 
+  // === Config pin bouton + LED ===
+  // Bouton actif HIGH : utiliser une résistance pull-down externe, bouton connecté à VCC quand appuyé
+  pinMode(buttonPin, INPUT);
+  pinMode(sleepLedPin, OUTPUT);
+  digitalWrite(sleepLedPin, LOW);
+
   client.setServer(mqtt_server, 1883);
   client.setCallback(callback);
 }
 
 // ================= LOOP =================
 void loop() {
-  if (!client.connected()) reconnect();
+  // Reconnexion MQTT non bloquante
+  tryReconnect();
   client.loop();
+
+  // Gestion non bloquante du servo : revenir en position initiale après duration
+  if (servoMoving) {
+    if (millis() - servoMoveStart >= servoMoveDuration) {
+      servo.write(positionInitiale);
+      servoMoving = false;
+    }
+  }
+
+  // ---- Lecture du bouton pour basculer le mode repos (debounce correct) ----
+  int reading = digitalRead(buttonPin);
+  if (reading != lastReading) {
+    lastButtonChange = millis();
+    lastReading = reading;
+  }
+
+  if ((millis() - lastButtonChange) > debounceDelay) {
+    // si l'état stabilisé a changé
+    if (reading != buttonState) {
+      buttonState = reading;
+      // front montant (appui) — bouton actif HIGH
+      if (buttonState == HIGH) {
+        sleepMode = !sleepMode;
+        Serial.print("Mode repos ");
+        Serial.println(sleepMode ? "ACTIF (bouton)" : "DESACTIVE (bouton)");
+        // Envoi de l'état du mode repos via MQTT
+        client.publish("iot/salle/mode_repos", sleepMode ? "ACTIF" : "DESACTIVE");
+      }
+    }
+  }
+  digitalWrite(sleepLedPin, sleepMode ? HIGH : LOW);
 
   // ===== Réception ZigBee sécurisée =====
   if (xbeeSerial.available()) {
     String trame = xbeeSerial.readStringUntil('\n');
     trame.trim();
 
+    Serial.print("Trame brute recu: '");
+    Serial.print(trame);
+    Serial.println("'");
+
     int sep = trame.indexOf('|');
     if (sep < 0) {
       Serial.println("Trame invalide (pas de |)");
+      Serial.print("Longueur trame: "); Serial.println(trame.length());
       return;
     }
 
@@ -152,6 +224,8 @@ void loop() {
 
     if (hmacRecu != hmacCalc) {
       Serial.println("HMAC invalide → message rejeté");
+      Serial.print("HMAC recu : "); Serial.println(hmacRecu);
+      Serial.print("HMAC calc : "); Serial.println(hmacCalc);
       return;
     }
 
@@ -168,6 +242,12 @@ void loop() {
   // ===== Vérification périodique =====
   if (millis() - dernierCheck >= intervalCheck) {
     dernierCheck = millis();
+
+    if (sleepMode) {
+      Serial.println("Mode repos actif: mesures et actions suspendues");
+      Serial.println("----------------------");
+      return;
+    }
 
     // sécurité : pas encore de donnée extérieure
     if (luminositeExterieure < 0) {
