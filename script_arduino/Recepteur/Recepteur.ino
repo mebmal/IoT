@@ -1,7 +1,9 @@
 #include <Servo.h>
 #include <SoftwareSerial.h>
 #include <WiFiS3.h>
+#include <WiFiSSLClient.h>
 #include <PubSubClient.h>
+#include "cert.h"
 
 #include "sha256.h"
 
@@ -40,7 +42,10 @@ const char* password = "ycmalik69";
 
 // === MQTT ===
 const char* mqtt_server = "10.234.159.242"; // IP PC Flask
-WiFiClient wifiClient;
+const int mqtt_port = 8883; // TLS/SSL
+const char* mqtt_user = "arduino_user";
+const char* mqtt_password = "secure_password";
+WiFiSSLClient wifiClient;
 PubSubClient client(wifiClient);
 
 // === Variables ===
@@ -95,8 +100,8 @@ void tryReconnect() {
   if (now - lastReconnectAttempt < reconnectInterval) return;
   lastReconnectAttempt = now;
 
-  Serial.print("Connexion MQTT...");
-  if (client.connect("ArduinoSalleClient")) {
+  Serial.print("Connexion MQTT TLS...");
+  if (client.connect("ArduinoSalleClient", mqtt_user, mqtt_password)) {
     Serial.println("OK");
     client.subscribe("iot/salle/lum");
   } else {
@@ -154,13 +159,18 @@ void setup() {
   }
   Serial.println(" OK");
 
+  wifiClient.setCACert(ca_cert);
+
   // === Config pin bouton + LED ===
   // Bouton actif HIGH : utiliser une résistance pull-down externe, bouton connecté à VCC quand appuyé
   pinMode(buttonPin, INPUT);
   pinMode(sleepLedPin, OUTPUT);
   digitalWrite(sleepLedPin, LOW);
 
-  client.setServer(mqtt_server, 1883);
+  // Désactiver la vérification du certificat (développement)
+  // En production, charger le certificat réel
+
+  client.setServer(mqtt_server, mqtt_port);
   client.setCallback(callback);
 }
 
