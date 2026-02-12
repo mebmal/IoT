@@ -41,7 +41,7 @@ const char* ssid = "𝙈𝙖𝙡𝙞𝙠'𝙨";
 const char* password = "ycmalik69";
 
 // === MQTT ===
-const char* mqtt_server = "10.234.159.242"; // IP PC Flask
+const char* mqtt_server = "10.234.159.242"; // IP du broker Mosquitto
 const int mqtt_port = 8883; // TLS/SSL
 const char* mqtt_user = "arduino_user";
 const char* mqtt_password = "secure_password";
@@ -160,6 +160,18 @@ void setup() {
   Serial.println(" OK");
 
   wifiClient.setCACert(ca_cert);
+
+  // NOTE: this board's TLS client does not implement `setInsecure()`
+
+  // --- Test de connexion TLS directe pour debugging ---
+  Serial.print("Test socket TLS vers "); Serial.print(mqtt_server); Serial.print(":"); Serial.println(mqtt_port);
+  if (wifiClient.connect(mqtt_server, mqtt_port)) {
+    Serial.println("Socket TLS: connecté");
+    wifiClient.stop();
+  } else {
+    Serial.println("Socket TLS: échec de connexion");
+  }
+
 
   // === Config pin bouton + LED ===
   // Bouton actif HIGH : utiliser une résistance pull-down externe, bouton connecté à VCC quand appuyé
