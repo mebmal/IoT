@@ -39,7 +39,7 @@ const char* ssid = "𝙈𝙖𝙡𝙞𝙠'𝙨";
 const char* password = "ycmalik69";
 
 // === MQTT ===
-const char* mqtt_server = "10.234.159.242"; // IP PC Flask
+const char* mqtt_server = "172.17.198.242"; // IP PC Flask
 WiFiClient wifiClient;
 PubSubClient client(wifiClient);
 
@@ -51,11 +51,27 @@ const unsigned long intervalCheck = 10000;
 unsigned long lastReconnectAttempt = 0;
 const unsigned long reconnectInterval = 2000;
 
+// === Reconnexion WiFi non bloquante ===
+unsigned long lastWiFiReconnectAttempt = 0;
+const unsigned long wifiReconnectInterval = 5000;
+
 // === Servo non bloquant ===
 bool servoMoving = false;
 unsigned long servoMoveStart = 0;
 const unsigned long servoMoveDuration = 500;
 int servoTargetAngle = 90;
+
+// === Plage horaire ===
+const int heureDebut = 7;
+const int minuteDebut = 30;
+const int heureFin = 20;
+const int minuteFin = 0;
+const int utcOffset = 1; // Décalage UTC en heures (1 = CET, 2 = CEST)
+
+// === Synchronisation temps ===
+unsigned long epochTime = 0;           // Temps Unix en secondes
+unsigned long lastSyncMillis = 0;      // millis() au moment de la dernière sync
+const unsigned long syncInterval = 3600000; // Re-sync toutes les heures
 
 bool ordreAllumer = false;        // Commande MQTT
 int luminositeExterieure = -1;    // Reçue via ZigBee
@@ -87,6 +103,30 @@ void callback(char* topic, byte* payload, unsigned int length) {
   }
 }
 
+// ================= WIFI RECONNECT =================
+// Try to reconnect once (non-blocking). Called periodically from loop().
+void tryReconnectWiFi() {
+  if (WiFi.status() == WL_CONNECTED) return;
+  unsigned long now = millis();
+  if (now - lastWiFiReconnectAttempt < wifiReconnectInterval) return;
+  lastWiFiReconnectAttempt = now;
+
+  Serial.print("Reconnexion WiFi...");
+  WiFi.begin(ssid, password);
+  // Attendre jusqu'à 5 secondes la connexion
+  unsigned long startTime = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - startTime) < 5000) {
+    delay(500);
+    Serial.print(".");
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println(" OK");
+    syncTime(); // Re-synchroniser l'heure avec le WiFi
+  } else {
+    Serial.println(" Ressai dans 5s...");
+  }
+}
+
 // ================= MQTT RECONNECT =================
 // Try to reconnect once (non-blocking). Called periodically from loop().
 void tryReconnect() {
@@ -105,7 +145,7 @@ void tryReconnect() {
   }
 }
 
-// ================= LECTURE LUM INTERIEURE =================
+// ================= LECTEUR LUM INTERIEURE =================
 int lireLuminositeInterieure() {
   int somme = 0;
   for (int i = 0; i < 10; i++) {
@@ -117,6 +157,70 @@ int lireLuminositeInterieure() {
 
 bool lumiereAllumee(int lum) {
   return lum < seuilInterieur;
+}
+
+// ================= VÉRIFICATION PLAGE HORAIRE =================
+bool estDansPlageHoraire() {
+  if (epochTime == 0) return true; // En attente de sync, permet les actions
+  
+  // Calculer le temps actuel basé sur epochTime + offset depuis lastSyncMillis
+  unsigned long currentEpoch = epochTime + ((millis() - lastSyncMillis) / 1000);
+  
+  // Convertir en heure/jour locale (UTC + offset)
+  uint32_t secondesParJour = currentEpoch % 86400;
+  uint32_t jourDepuisEpoch = currentEpoch / 86400;
+  
+  int heureUTC = (secondesParJour / 3600) % 24;
+  int minute = (secondesParJour / 60) % 60;
+  
+  // Appliquer le décalage horaire
+  int heure = (heureUTC + utcOffset) % 24;
+  if (heureUTC + utcOffset >= 24) {
+    jourDepuisEpoch++;
+  }
+  
+  // Calculer le jour de la semaine (0=jeudi 1/1/1970, 1=vendredi, etc.)
+  // 4 = jeudi 1/1/1970. Lundi = 1, ..., vendredi = 5, samedi = 6, dimanche = 0
+  int jourSemaine = (jourDepuisEpoch + 4) % 7;
+  
+  // DEBUG: afficher l'heure calculée
+  Serial.print("[CHECK HEURE] UTC: ");
+  Serial.print(heureUTC); Serial.print("h ");
+  Serial.print(minute); Serial.print("m | Locale: ");
+  Serial.print(heure); Serial.print("h ");
+  Serial.print(minute); Serial.print("m | Jour: ");
+  Serial.print(jourSemaine); Serial.print(" ");
+  
+  // Lundi (1) à Vendredi (5)
+  if (jourSemaine < 1 || jourSemaine > 5) {
+    Serial.println("(WEEK-END)");
+    return false; // Week-end
+  }
+  
+  int timeEnMinutes = heure * 60 + minute;
+  int startEnMinutes = heureDebut * 60 + minuteDebut;
+  int endEnMinutes = heureFin * 60 + minuteFin;
+  
+  bool dansPlage = (timeEnMinutes >= startEnMinutes && timeEnMinutes < endEnMinutes);
+  Serial.print("(");
+  Serial.print(startEnMinutes / 60); Serial.print("h");
+  Serial.print(startEnMinutes % 60); Serial.print(" - ");
+  Serial.print(endEnMinutes / 60); Serial.print("h");
+  Serial.print(endEnMinutes % 60); 
+  Serial.println(dansPlage ? ") ✓" : ") ✗");
+  
+  return dansPlage;
+}
+
+// ================= SYNCHRONISATION TEMPS =================
+void syncTime() {
+  unsigned long wifiTime = WiFi.getTime();
+  if (wifiTime > 1000000000) { // Vérifier que l'heure est valide
+    epochTime = wifiTime;
+    lastSyncMillis = millis();
+    Serial.print("Heure synchronisée : ");
+    Serial.println(wifiTime);
+  }
 }
 
 // ================= SERVO =================
@@ -154,6 +258,23 @@ void setup() {
   }
   Serial.println(" OK");
 
+  // === Synchronisation temps via WiFi ===
+  Serial.print("Synchronisation NTP...");
+  int attempts = 0;
+  while (epochTime == 0 && attempts < 20) {
+    syncTime();
+    if (epochTime == 0) {
+      delay(500);
+      Serial.print(".");
+      attempts++;
+    }
+  }
+  if (epochTime > 0) {
+    Serial.println(" OK");
+  } else {
+    Serial.println(" (Impossible - continuant sans heure valide)");
+  }
+
   // === Config pin bouton + LED ===
   // Bouton actif HIGH : utiliser une résistance pull-down externe, bouton connecté à VCC quand appuyé
   pinMode(buttonPin, INPUT);
@@ -166,9 +287,19 @@ void setup() {
 
 // ================= LOOP =================
 void loop() {
+  // Reconnexion WiFi non bloquante
+  tryReconnectWiFi();
+
   // Reconnexion MQTT non bloquante
   tryReconnect();
   client.loop();
+
+  // === Re-synchronisation temps périodique ===
+  static unsigned long lastSync = 0;
+  if (millis() - lastSync >= syncInterval) {
+    lastSync = millis();
+    syncTime();
+  }
 
   // Gestion non bloquante du servo : revenir en position initiale après duration
   if (servoMoving) {
@@ -245,6 +376,12 @@ void loop() {
 
     if (sleepMode) {
       Serial.println("Mode repos actif: mesures et actions suspendues");
+      Serial.println("----------------------");
+      return;
+    }
+
+    if (!estDansPlageHoraire()) {
+      Serial.println("En dehors de la plage horaire (lun-ven 7h30-20h): actions suspendues");
       Serial.println("----------------------");
       return;
     }
